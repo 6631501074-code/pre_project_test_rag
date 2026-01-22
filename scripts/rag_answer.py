@@ -1,9 +1,14 @@
+import os
 import sys
 import re
 from pathlib import Path
 from typing import List, Dict
 
 from search_hybrid import search_hybrid_results
+try:
+    from google import genai
+except Exception:
+    genai = None
 
 CHUNKS_DIR = Path("data/processed/chunks")
 
@@ -202,6 +207,46 @@ def soften_step_th(step: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
+def build_llm_prompt(question: str, steps: List[str], refs: List[tuple]) -> str:
+    steps_block = "\n".join([f"{i+1}. {s}" for i, s in enumerate(steps, 1)])
+    refs_block = "\n".join([f"- {title} หน้า {pages}" for title, pages in refs])
+    if not steps_block:
+        steps_block = "ไม่มีขั้นตอนที่ชัดเจนจากข้อมูลที่ค้นได้"
+    if not refs_block:
+        refs_block = "- ไม่มี"
+
+    return (
+        "บทบาท: ผู้ช่วยสรุปคำตอบจากคู่มือของมหาวิทยาลัยแม่ฟ้าหลวง\n"
+        "ข้อกำหนดสำคัญ:\n"
+        "1) ตอบเป็นภาษาไทยล้วนเท่านั้น (ห้ามมีคำอังกฤษ ยกเว้นชื่อเมนูที่จำเป็นจริงๆ)\n"
+        "2) ห้ามแต่งเติมข้อมูลที่ไม่มีในข้อมูลที่ค้นได้\n"
+        "3) ตอบให้เป็นขั้นตอนกระชับ เข้าใจง่าย และอ้างอิงหน้าเอกสาร\n\n"
+        f"คำถาม: {question}\n\n"
+        "ข้อมูลที่ค้นได้:\n"
+        "ขั้นตอนดิบ:\n"
+        f"{steps_block}\n\n"
+        "อ้างอิง:\n"
+        f"{refs_block}\n\n"
+        "รูปแบบคำตอบที่ต้องการ:\n"
+        "คำตอบสรุป (1-2 บรรทัด)\n"
+        "ขั้นตอน:\n"
+        "1. ...\n"
+        "2. ...\n"
+        "อ้างอิง:\n"
+        "- เอกสาร หน้า x-y\n"
+    )
+
+def generate_with_gemini(prompt: str) -> str:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key or genai is None:
+        return ""
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model="models/gemini-2.5-flash",
+        contents=prompt
+    )
+    return (response.text or "").strip()
+
 # ---------- summary ----------
 def build_summary(question: str, top_text: str) -> str:
     q = (question or "").lower()
@@ -244,7 +289,7 @@ def filter_by_intent(results: List[Dict], intent: str) -> List[Dict]:
     if intent == "general":
         return results
     kept = [r for r in results if chunk_matches_intent(r["chunk"].get("text",""), intent)]
-    return kept if kept else results  # ถ้าไม่เหลือเลย ให้ fallback เป็นเดิม
+    return kept
 
 # ---------- compose answer ----------
 def compose_answer(question: str, results: List[Dict]) -> str:
@@ -385,17 +430,27 @@ def main():
             seen.add(s)
             final_steps.append(s)
 
-    print("**ขั้นตอน (จากคู่มือ):**")
-    step_no = 1
+    steps_th = []
     for s in final_steps[:8]:
         s_th = soften_step_th(s)
-        if not s_th:
-            continue
-        print(f"{step_no}. {s_th}")
-        step_no += 1
+        if s_th:
+            steps_th.append(s_th)
+
+    uniq_refs = list(dict.fromkeys(refs))
+
+    prompt = build_llm_prompt(query, steps_th, uniq_refs)
+    llm_text = generate_with_gemini(prompt)
+
+    if llm_text:
+        print("\n" + llm_text + "\n")
+        return
+
+    print("**ขั้นตอน (จากคู่มือ):**")
+    for i, s in enumerate(steps_th, 1):
+        print(f"{i}. {s}")
 
     print("\n**อ้างอิง:**")
-    for title, pages in dict.fromkeys(refs):
+    for title, pages in uniq_refs:
         print(f"- {title} หน้า {pages}")
 
 if __name__ == "__main__":
